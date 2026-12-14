@@ -5,6 +5,7 @@ require 'ostruct'
 require 'rexml/document'
 require 'tmpdir'
 require 'timeout'
+require 'zlib'
 require_relative '../lib/util/util'
 require_relative '../lib/webui'
 require_relative '../lib/api/webui'
@@ -14,9 +15,15 @@ SOURCE = File.read(File.join(ROOT, 'scripts', 'uberbar_eo.lic'))
 BASELINE = File.read(File.join(__dir__, 'uberbar_eo_v210_baseline.rb'))
 LICH_VERSION = '5.25.1'
 LIB_DIR = File.join(ROOT, 'lib')
-SCRIPT_DIR = File.join(ROOT, 'scripts')
 DATA_DIR = Dir.mktmpdir('uberbar-integration-')
+SCRIPT_DIR = File.join(DATA_DIR, 'scripts')
 Minitest.after_run { FileUtils.remove_entry(DATA_DIR) }
+FileUtils.mkdir_p(SCRIPT_DIR)
+png_chunk = ->(type, data) { [data.bytesize].pack('N') + type + data + [Zlib.crc32(type + data)].pack('N') }
+pixels = ("\x00".b * (1060 * 4 + 1)) * 1484
+File.binwrite(File.join(SCRIPT_DIR, 'customuberbarwebuidoll.png'),
+              "\x89PNG\r\n\x1a\n".b + png_chunk.call('IHDR', [1060, 1484, 8, 6, 0, 0, 0].pack('NNCCCCC')) +
+              png_chunk.call('IDAT', Zlib::Deflate.deflate(pixels)) + png_chunk.call('IEND', ''.b))
 
 def respond(message) = $messages << message
 def echo(message) = respond(message)
@@ -407,31 +414,69 @@ class UberBarIntegrationTest < Minitest::Test
   def test_uberbar_filters_report_lines_and_keeps_scroll_on_incomplete_exp
     launch('help')
     expiry = Time.now + 3600
-    state = { scroll_until: expiry }
+    state = { exp_scroll: [50, expiry] }
     reports = Queue.new
     unrelated = "<dialogData id='expr'><progressBar id='mindState' value='17'/></dialogData>"
     prompt = "<prompt time='17'>&gt;</prompt>"
-    experience = ['Level: 100 Fame: 100', 'Experience: 2400 Field Exp: 200/1000',
-                  unrelated, 'An unrelated creature arrives.', 'PTPs/MTPs: 1/2 ATPs: 76']
+    experience = ['Level: 100 Fame: 100', '', 'Experience: 2400 Field Exp: 200/1000',
+                  unrelated, 'An unrelated creature arrives.', 'PTPs/MTPs: 1/2 ATPs: 76',
+                  "Your mind can't take much more of this!  You must rest!",
+                  'You feel a strange sense of serenity and find that you are able to reflect on recent events with uncommon clarity.',
+                  'You feel a heightened understanding of events around you.']
     $reports['exp'] = [experience, false]
     reports << UberBarEO.check_experience(bonuses: true)
     refute UberBarEO.receive_periodic_report(state, reports)
-    assert_equal expiry, state[:scroll_until]
+    assert_equal [50, expiry], state[:exp_scroll]
     assert_equal ["#{unrelated}\n", "An unrelated creature arrives.\n"], $forwarded
     assert_empty DownstreamHook.filters
 
-    $reports['exp'] = [experience + [prompt], true]
+    $reports['exp'] = [experience + ["#{prompt}#{unrelated}"], true]
     reports << UberBarEO.check_experience(bonuses: true)
     assert UberBarEO.receive_periodic_report(state, reports)
-    assert_nil state[:scroll_until]
+    assert_nil state[:exp_scroll]
     assert_equal 76, state[:total_points]
-    assert_equal "#{prompt}\n", $forwarded.last
+    assert_equal "#{unrelated}\n", $forwarded.last
 
     health = 'Health: 90/<pushBold/>100<popBold/> Mana: 40/50 Stamina: 60/70 Spirit: 10/10'
-    $reports['resource'] = [[health, unrelated, 'Motes of Tranquility: 3/50,000 (Weekly) 4/200,000 (Total)', prompt], true]
+    $reports['resource'] = [[health, '', unrelated, 'Motes of Tranquility: 3/50,000 (Weekly) 4/200,000 (Total)', prompt], true]
     UberBarEO.capture_report('resource', UberBarEO::RESOURCE_REPORT_START, UberBarEO::RESOURCE_REPORT_LINE)
-    assert_equal ["#{unrelated}\n", "#{prompt}\n"], $forwarded
+    assert_equal ["#{unrelated}\n"], $forwarded
     assert_empty DownstreamHook.filters
+  end
+
+  def test_experience_scroll_chip_shows_actual_percentage
+    launch('help')
+    date = (Date.today + 2).strftime('%m/%d/%Y')
+    [50, 100].each do |percent|
+      line = "You currently are enlightened, earning +#{percent}% base experience until #{date} at 14:16 elven time standard."
+      $reports['exp'] = [['Level: 100 Fame: 100', 'Experience: 2400 Field Exp: 200/1000',
+                          'PTPs/MTPs: 1/2 ATPs: 76', line, "<prompt time='17'>&gt;</prompt>"], true]
+      report = UberBarEO.check_experience(bonuses: true)
+      assert_equal percent, report.fetch(:exp_scroll).first
+      assert_equal ["#{percent}%", true], UberBarEO::WebUI.exp_bonuses(report[:exp_scroll]).assoc(:scroll).values_at(1, 2)
+      assert_empty $forwarded
+    end
+  end
+
+  def test_custom_doll_rejects_wrong_dimensions_and_invalid_png
+    launch('help')
+    art = UberBarEO::WebUI::Art
+    Dir.mktmpdir('uberbar-doll-') do |dir|
+      expected = File.join(SCRIPT_DIR, 'customuberbarwebuidoll.png')
+      assert_equal [1060, 1484], art.doll_dimensions(expected)
+      assert art.ensure(dir, doll: expected).key?(:doll)
+      wrong_size = File.join(dir, 'small.png')
+      art.png(wrong_size, 2, 3) { [0, 0, 0, 0] }
+      broken = File.join(dir, 'broken.png')
+      File.binwrite(broken, 'not a PNG')
+      [wrong_size, broken].each do |path|
+        warned = false
+        names = art.ensure(dir, doll: path) { warned = true }
+        assert warned
+        refute names.key?(:doll)
+        assert names.key?(:figure)
+      end
+    end
   end
 
   def with_method(target, name, replacement)
