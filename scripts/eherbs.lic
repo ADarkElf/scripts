@@ -13,13 +13,15 @@
       contributors: Tillmen, Tysong, Doug, Rinualdo, Xanlin, Deysh
               game: Gemstone
               tags: healing, herbs
-          required: Lich >= 5.26.0
+          required: Lich >= 5.27.0
            version: 3.0.0
   3.0.0 (2026-11-22)
-    - ;eherbs setup is a Lich WebUI window instead of GTK; same options; Save & Close saves, Cancel or closing the window discards
-    - setup checks Stock to % of Capacity: blank, or a whole number from 0 to 100
+    - ;eherbs setup is a Lich WebUI window instead of GTK; Save & Close saves, Cancel or closing the window discards
+    - setup groups the options by what they are for (Herbs, What to heal, Buying herbs, Spells before healing, Survival kit) and says under each what it does; options this character cannot use say why
+    - setup picks the herb container from the containers you wear (a name can still be typed) and sets the stock level with a 0-100 number field
+    - ;eherbs settings shows the same names and groups, with on/off and the stock level in words
     - ;eherbs settings no longer needs GTK
-    - ;eherbs setup on Lich older than 5.26.0 says to update Lich; under --no-gui it says there is no window; the command line still works on older Lich
+    - ;eherbs setup on Lich older than 5.27.0 says to update Lich; under --no-gui it says there is no window; the command line still works on older Lich
     - changing only the Herb Sack in setup now re-detects a Survivalist's Kit
   2.2.1 (2026-09-14)
     - warn on stock when a Survivalist's Kit is used without a stock % set, instead of silently reporting fully stocked
@@ -604,10 +606,11 @@ module EHerbs
     def start
       setup = self
       form = nil
-      values = @settings.merge(herb_container: @settings[:herb_container].to_s.strip, stock: @settings[:stock].to_s.strip)
+      stock = @settings[:stock].to_s.delete('%').to_f.clamp(0, 100).round
+      values = @settings.merge(herb_container: @settings[:herb_container].to_s.strip, stock: stock)
       form = Lich::WebUI::SettingsForm.new(
         owner: @owner, id: PAGE_ID, title: 'EHerbs Setup', values: values, fields: fields,
-        props: { size: [700, 440], viewport: true },
+        props: { size: [640, 760], viewport: true },
         normalize: ->(draft) { setup.normalize(draft) },
         layout: ->(ui, field, save) { setup.render(ui, field, save, -> { form.close }) }
       )
@@ -615,92 +618,134 @@ module EHerbs
       if result
         EHerbs.load(result)
       else
-        respond ' EHerbs setup closed WITHOUT saving. Use the Save & Close button to save.'
+        respond ' EHerbs setup closed; your settings are unchanged. Save & Close saves them.'
       end
       result
     end
 
-    STOCK_TIP = "When using ;eherbs stock it will fill your herb sack to a percentage of it's capacity.\n" \
-                'Primarily intended for survival kits but will work for ordinary containers.'
-    DISTILLER_TIP = 'Checks the survival kit when eherbs is used and keeps the distiller active. ' \
-                    'Survival kits were introduced at Dusk Ruin 2023 as a special herb container.'
-    SPLIT_BLOOD_TIP = "Count and stock major blood (yabathilium, Bloody Krolvin ale, Olak's Ol'style ale, green mushroom potion, " \
-                      'sassafras tea) separately from acantha. When off, all blood herbs are combined as before.'
-    CHECKS = [
-      [:buy_missing, 'Buy missing herbs'], [:deposit_coins, 'Deposit Coins'], [:use_mending, 'Use Sigil of Mending'],
-      [:skip_scars, 'Skip level 1 scars'], [:blood_toggle, 'Heal Blood Only'],
-      [:use650, 'Assume Aspect (650) Yierka'], [:use_yaba, 'Use yabathilium first'],
-      [:distiller, 'Use Distiller (survival kits only)', DISTILLER_TIP], [:use1035, 'Song of Tonis (1035)'],
-      [:use_potions, 'Try to use potions before plants'], [:split_blood, 'Separate major/minor blood', SPLIT_BLOOD_TIP]
+    # Every option once, in the window's order: its label and what it does in
+    # plain words. The window and ;eherbs settings read the same text.
+    OPTIONS = {
+      herb_container: { label: 'Herb container',
+                        note: 'Where your herbs are kept. ;eherbs uses it whenever you do not name a container.' },
+      stock: { label: 'Stock level (%)',
+               note: "How much ;eherbs stock buys: a percent of the usual doses of each herb, or of a survival kit's " \
+                              'capacity. 100 fills it; 0 keeps the usual doses.' },
+      blood_toggle: { label: 'Heal only lost health',
+                      note: 'Every ;eherbs restores health and leaves wounds and scars alone, as ;eherbs blood does. Leave it off for normal healing.' },
+      skip_scars: { label: 'Leave rank 1 scars',
+                    note: 'Rank 1 scars are not healed; rank 2 and 3 scars still are.' },
+      use_potions: { label: 'Potions before plants',
+                     note: 'For each wound, drinks a potion or tincture if you have one before eating a plant.' },
+      use_yaba: { label: 'Yabathilium first for health',
+                  note: 'Restores lost health with yabathilium fruit before any other blood herb.' },
+      buy_missing: { label: 'Buy missing herbs',
+                     note: 'When no herb for a wound is on hand, walks to the herbalist, buys one (withdrawing silver if you ' \
+                              'carry 4,000 or less) and walks back.' },
+      deposit_coins: { label: 'Bank silver after buying',
+                       note: 'When it withdrew silver to buy herbs, takes the silver you carry back to the bank at the end.' },
+      use_mending: { label: 'Sigil of Mending (9713)',
+                        note: 'Uses the sigil before healing when it is not already up.', needs: 'Guardians of Sunfist rank 13 or higher' },
+      use1035: { label: 'Song of Tonis (1035)',
+                        note: 'Sings it before healing when it is not already running.', needs: 'Song of Tonis (1035)' },
+      use650: { label: 'Aspect of the Yierka (650)',
+                        note: 'Assumes the yierka aspect before healing when it is not already active.', needs: 'Assume Aspect (650)' },
+      distiller: { label: 'Keep the distiller working',
+                   note: "After healing, sets a survival kit's Liquid Extractor on a herb that has no liquid form yet. " \
+                              'It turns on by itself when your kit has the Liquid Extractor unlock.' },
+      split_blood: { label: 'Stock major blood separately',
+                     note: "Counts and stocks major blood (yabathilium, Bloody Krolvin ale, Olak's Ol'style ale, green mushroom " \
+                              'potion, sassafras tea) apart from acantha. Off: every blood herb counts together.' },
+    }.freeze
+    SECTIONS = [
+      ['Herbs', nil, %i[herb_container stock]],
+      ['What to heal', nil, %i[blood_toggle skip_scars use_potions use_yaba]],
+      ['Buying herbs', nil, %i[buy_missing deposit_coins]],
+      ['Spells before healing', 'Each is cast only when you know it and have the mana.', %i[use_mending use1035 use650]],
+      ['Survival kit', "Only for a Survivalist's Kit used as the herb container.", %i[distiller split_blood]],
     ].freeze
+    CHECKS = OPTIONS.keys - %i[herb_container stock]
+
+    # Why an option this character cannot use is greyed out, or nil.
+    def unavailable(key)
+      needs = OPTIONS.dig(key, :needs)
+      disabled?(key) && needs ? "Needs #{needs}." : nil
+    end
+
+    # Worn containers to pick from; the saved name stays first and a name can still be typed.
+    def container_choices
+      worn = GameObj.inv.to_a.select { |item| item.contents || item.type.to_s =~ /container/ }.map(&:name)
+      ([@settings[:herb_container].to_s.strip] + worn).reject(&:empty?).uniq.first(40)
+    rescue StandardError
+      [@settings[:herb_container].to_s.strip].reject(&:empty?)
+    end
 
     def fields
-      checks = CHECKS.map do |key, label, tip|
-        field = { key: key, type: :checkbox, label: label, disabled: disabled?(key) }
-        field[:tooltip] = tip if tip
-        field
+      checks = CHECKS.map do |key|
+        { key: key, type: :checkbox, label: OPTIONS.dig(key, :label), disabled: disabled?(key) }
       end
       checks + [
-        { key: :herb_container, type: :text_input },
-        { key: :stock, type: :text_input, placeholder: '0 - 100', tooltip: STOCK_TIP },
+        { key: :herb_container, type: :select, editable: true, options: Lich::WebUI::SettingsForm.choice_options(container_choices),
+          placeholder: 'herb pouch' },
+        { key: :stock, type: :number_input, min: 0, max: 100, step: 5, stepper_buttons: true },
       ]
     end
 
-    # Trims text and accepts a blank stock or a whole number from 0 to 100.
+    # Trims the container and keeps stock a whole number from 0 to 100 (0 is
+    # saved blank, the usual doses, as before).
     def normalize(draft)
       draft[:herb_container] = draft[:herb_container].to_s.strip
       stock = draft[:stock].to_s.strip.delete('%')
-      unless stock.empty?
-        raise ArgumentError, 'Stock to % of Capacity must be a whole number from 0 to 100, or blank.' unless stock.match?(/\A\d+\z/) && stock.to_i <= 100
+      raise ArgumentError, 'Stock level must be a whole number from 0 to 100.' unless stock.empty? || (stock.match?(/\A\d+(?:\.0+)?\z/) && stock.to_f <= 100)
 
-        stock = stock.to_i
-      end
-      draft[:stock] = stock
-      CHECKS.each { |key, _| draft[key] = draft[key] ? true : false }
+      draft[:stock] = stock.to_i.positive? ? stock.to_i : ''
+      CHECKS.each { |key| draft[key] = draft[key] ? true : false }
       draft
     end
 
     def render(ui, field, save, cancel)
+      setup = self
       ui.stack(key: 'eherbs', gap: 6, margin: 8, fill: true) do
+        ui.text(key: 'intro', emphasis: :subtle,
+                content: 'How ;eherbs heals this character. The same options can be set for one run on the command line (;eherbs help).')
         ui.scroll(key: 'body', fill: true) do
-          ui.stack(key: 'panels', gap: 8) do
-            ui.group(key: 'general', label: 'General') do
-              ui.columns(key: 'general-cols', count: 2, weights: [2, 3], gap: 12, row_align: :start) do
-                ui.stack(slot: '0', key: 'general-checks', gap: 4) do
-                  %i[buy_missing deposit_coins use_mending skip_scars blood_toggle].each { |key| field.call(ui, key) }
+          ui.stack(key: 'sections', gap: 8) do
+            SECTIONS.each_with_index do |(title, about, keys), index|
+              ui.group(key: "section-#{index}", label: title) do
+                ui.stack(key: "section-#{index}-body", gap: 6) do
+                  ui.text(key: "section-#{index}-about", emphasis: :subtle, content: about) if about
+                  keys.each { |key| setup.option(ui, field, key) }
                 end
-                ui.grid(slot: '1', key: 'general-values', cols: 2, homogeneous: false, expand_columns: [2], row_gap: 6, column_gap: 10) do
-                  ui.text(key: 'l-sack', content: 'Herb Sack')
-                  field.call(ui, :herb_container)
-                  ui.text(key: 'l-stock', content: 'Stock to % of Capacity')
-                  field.call(ui, :stock)
-                end
-              end
-            end
-            ui.group(key: 'misc', label: 'Misc') do
-              # flow: as many of the 3 columns as fit; reflows with the window.
-              ui.grid(key: 'misc-checks', cols: 3, flow: true, gap: 4) do
-                %i[use650 use_yaba distiller use1035 use_potions split_blood].each { |key| field.call(ui, key) }
               end
             end
           end
         end
         ui.columns(key: 'footer', count: 3, weights: [5, 1, 1], compact: true, row_align: :center, gap: 6) do
-          ui.text(slot: '0', key: 'footer-text', emphasis: :subtle, content: 'Cancel or closing the window discards changes.')
+          ui.text(slot: '0', key: 'footer-text', emphasis: :subtle, content: 'Cancel or closing the window keeps your old settings.')
           ui.button(slot: '1', key: 'cancel', label: 'Cancel', on: { activate: ->(_ev) { cancel.call } })
           save.call(ui, slot: '2', variant: :primary)
         end
       end
     end
 
+    # One option: a checkbox, or a label and its field, with what it does underneath.
+    def option(ui, field, key)
+      note = [OPTIONS.dig(key, :note), unavailable(key)].compact.join(' ')
+      ui.stack(key: "opt-#{key}", gap: 1) do
+        if CHECKS.include?(key)
+          field.call(ui, key)
+        else
+          ui.columns(key: "opt-#{key}-row", count: 2, weights: [1, 3], compact: true, row_align: :center, gap: 10) do
+            ui.text(slot: '0', key: "opt-#{key}-label", content: OPTIONS.dig(key, :label))
+            field.call(ui, key, slot: '1')
+          end
+        end
+        ui.text(key: "opt-#{key}-note", emphasis: :subtle, content: note, margin: { left: CHECKS.include?(key) ? 24 : 0 })
+      end
+    end
+
     def list(cat_to_list: 'all')
       indent_size = 2
-      print_array =
-        proc do |key, value, indent|
-          _respond("#{' ' * indent_size * indent.to_i}#{key}:")
-          value.sort!.each { |entry| _respond("#{' ' * indent_size * (indent.to_i + 1)}#{value.index(entry) + 1}. #{entry}") }
-        end
-
       print_value = proc { |key, value, indent| _respond("#{' ' * indent_size * indent.to_i}#{key}: #{value}") }
 
       categories = cat_to_list == 'all' ? %w[general] : [cat_to_list]
@@ -714,18 +759,16 @@ module EHerbs
         EHerbs.data[:herb_sack] = Utility.find_herbsack
       end
 
-      categories.each do |opt|
+      categories.each do |_opt|
         _respond(output) unless output.empty?
-        _respond("#{monsterbold_start}= #{opt.capitalize} =#{monsterbold_end}\n")
-        @@categories[opt.to_sym].each do |id, _|
-          if id == :herb_container
-            value = "id: #{EHerbs.data[:herb_sack].id} | name: #{EHerbs.data[:herb_sack].name}"
-          else
-            value = @settings[id]
-          end
-          value.instance_of?(Array) ? print_array.call(id, value, 1) : print_value.call(id, value, 1)
+        # Grouped and named as in ;eherbs setup.
+        SECTIONS.each do |title, _about, keys|
+          _respond("#{monsterbold_start}= #{title} =#{monsterbold_end}\n")
+          keys.each { |id| print_value.call(OPTIONS.dig(id, :label), shown_value(id), 1) }
         end
       end
+      _respond("#{' ' * indent_size}Change these with #{$clean_lich_char}#{Script.current.name} setup, or see #{$clean_lich_char}#{Script.current.name} help.")
+      return _respond if EHerbs.data[:herb_sack].nil?
 
       herb_names = []
       EHerbs.data[:herb_sack].contents.each { |herb|
@@ -741,6 +784,21 @@ module EHerbs
       return unless $frontend == 'stormfront'
 
       _respond("<output class=\"\"/>\n")
+    end
+
+    # A setting as ;eherbs settings shows it.
+    def shown_value(id)
+      value = @settings[id]
+      case id
+      when :herb_container
+        sack = EHerbs.data[:herb_sack]
+        sack ? "#{sack.name} (##{sack.id})" : (value.to_s.empty? ? 'not set' : "#{value} (not found on you)")
+      when :stock
+        value.to_s.strip.empty? || value.to_i.zero? ? 'usual doses' : "#{value.to_s.delete('%')}%"
+      else
+        text = value ? 'on' : 'off'
+        (why = unavailable(id)) ? "#{text} (#{why.chomp('.').sub('Needs', 'needs')})" : text
+      end
     end
 
     def self.update_setting(key, value)
@@ -2711,8 +2769,9 @@ module EHerbs
       respond "   #{$clean_lich_char}#{Script.current.name} set 1035 <on/off>          same as above" if Spell[1035].known?
       respond "   #{$clean_lich_char}#{Script.current.name} set herbsack <container>   sets which container you use if one isn't"
       respond '                                        specified on the command line'
+      respond "   #{$clean_lich_char}#{Script.current.name} set stock <percent>     how much ;eherbs stock buys (0 = usual doses)"
       respond
-      respond ' To access UI:'
+      respond ' To see and change every setting in a window, with what each one does:'
       respond "   #{$clean_lich_char}#{Script.current.name} setup"
       respond
     end
@@ -3442,7 +3501,7 @@ module EHerbs
     exit
   elsif Script.current.vars[1] == 'setup'
     if !(defined?(Lich::API) && Lich::API.respond_to?(:webui_page))
-      respond %q( EHerbs setup needs Lich 5.26.0 or later (Lich's WebUI). Please update Lich; the command-line options still work (;eherbs help).)
+      respond %q( EHerbs setup needs Lich 5.27.0 or later (Lich's WebUI). Please update Lich; the command-line options still work (;eherbs help).)
     elsif !Setup.available?
       respond %q( EHerbs setup has no window while Lich runs with --no-gui; the command-line options still work (;eherbs help).)
     else
