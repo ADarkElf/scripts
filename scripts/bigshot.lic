@@ -8,7 +8,7 @@
   contributors: SpiffyJr, Tillmen, Kalros, Hazado, Tysong, Athias, Falicor, Deysh, Nisugi
           game: Gemstone
           tags: hunting, bigshot, combat
-       version: 5.18.1
+       version: 5.18.2
       required: Lich >= 5.22.0
 
   Setup Instructions: https://gswiki.play.net/Script_Bigshot
@@ -17,6 +17,11 @@
 
   Version Control:
   Major_change.feature_addition.bugfix
+  v5.18.2  (2026-12-23)
+    - fix: the interaction monitor (Monitor Interactions in ;bigshot setup) never raised an alert, because it never read its watch and safe lists
+    - fix: the default watch and safe lists lost their backslashes, so channel chat such as [General]-GSIV: did not count as safe; a stored copy of the broken default safe list is repaired once
+    - fix: a watch or safe list you emptied in ;bigshot setup came back with the defaults the next time bigshot started; an empty watch list now means no alerts
+    - fix: a mistyped pattern in the watch or safe list no longer stops the monitor; bigshot names the entry, leaves it out and keeps watching
   v5.18.1  (2026-11-24)
     - fix: loading an older or hand-edited profile could make bigshot leave rooms right after targeting
     - the setup window's "stop for dead players" option now starts unchecked, matching what bigshot did when it wasn't set
@@ -218,12 +223,20 @@ if UserVars
   UserVars.op ||= {}
 
   # First time running a version with monitor strings that can be specified, set up default values
-  if UserVars.op["monitor_strings"].nil? || UserVars.op["monitor_strings"].empty?
-    UserVars.op["monitor_strings"] = "SEND||POLICY||[Rr](\s)*[Ee](\s)*[Pp](\s)*[Oo](\s)*[Rr](\s)*[Tt]||speaking to you||unresponsive||taps you||nods to you||lease respond||not in control||violation||lease speak||peak out loud||Y U SHOU D||whispers,||speaking to you||smiles at you||waves to you||grins at you||hugs you||takes hold your hand||grabs your hand||clasps your hand||trying to drag you"
+  # Only a list that was never set is seeded: one the user emptied stays empty.
+  if UserVars.op["monitor_strings"].nil?
+    # Single-quoted so the regex backslashes (\s, \[, \w) are kept.
+    UserVars.op["monitor_strings"] = 'SEND||POLICY||[Rr](\s)*[Ee](\s)*[Pp](\s)*[Oo](\s)*[Rr](\s)*[Tt]||speaking to you||unresponsive||taps you||nods to you||lease respond||not in control||violation||lease speak||peak out loud||Y U SHOU D||whispers,||speaking to you||smiles at you||waves to you||grins at you||hugs you||takes hold your hand||grabs your hand||clasps your hand||trying to drag you'
   end
 
-  if UserVars.op["monitor_safe_strings"].nil? || UserVars.op["monitor_safe_strings"].empty?
-    UserVars.op["monitor_safe_strings"] = "\[(?!Private)\w*\]-GS(?:T|IV):||We've noted a troubling increase in bandit activity recently||inviting you to join||Dreavening"
+  monitor_safe_default = '\[(?!Private)\w*\]-GS(?:T|IV):||We\'ve noted a troubling increase in bandit activity recently||inviting you to join||Dreavening'
+  if UserVars.op["monitor_safe_strings"].nil?
+    UserVars.op["monitor_safe_strings"] = monitor_safe_default
+  elsif UserVars.op["monitor_safe_strings"] == "[(?!Private)w*]-GS(?:T|IV):||We've noted a troubling increase in bandit activity recently||inviting you to join||Dreavening"
+    # One-time repair: older versions stored the default double-quoted, which
+    # dropped its backslashes, so channel chat no longer counted as safe.
+    # Only that exact stored value is rewritten; an edited list is left alone.
+    UserVars.op["monitor_safe_strings"] = monitor_safe_default
   end
 
   UserVars.save
@@ -6851,6 +6864,33 @@ class Bigshot
     end
   end
 
+  # Builds the pattern text for one of the interaction monitor's lists.
+  #
+  # Entries are separated by "||". An empty list matches nothing. When the
+  # list as a whole is not a valid pattern, the entries that are not valid on
+  # their own are left out with a warning, so the monitor still starts.
+  #
+  # @param key [String] "monitor_strings" or "monitor_safe_strings"
+  # @param list_name [String] what to call the list in a warning
+  # @return [String] regex source for the monitor script
+  def monitor_pattern(key, list_name)
+    valid = proc do |text|
+      Regexp.new(text)
+    rescue RegexpError
+      nil
+    end
+    entries = UserVars.op[key].to_s.split('||').reject(&:empty?)
+    unless valid.call(entries.join('|'))
+      entries, bad = entries.partition { |entry| valid.call(entry) }
+      bad.each { |entry| message("yellow", "Bigshot: the interaction monitor is leaving \"#{entry}\" out of its #{list_name} list, it is not a valid pattern. Fix it in ;bigshot setup.") }
+      unless valid.call(entries.join('|'))
+        message("yellow", "Bigshot: the interaction monitor's #{list_name} list is not a valid pattern and is not used this run. Fix it in ;bigshot setup.")
+        entries = []
+      end
+    end
+    entries.empty? ? '(?!)' : entries.join('|')
+  end
+
   # Starts the monitor that watches for other players interacting with the hunt.
   #
   # @return [void]
@@ -6859,8 +6899,8 @@ class Bigshot
 
     if @MONITOR_INTERACTION
       start_exec_script(<<-eos
-        watch_list = /#{@monitor_strings.gsub("||", "|")}/io
-        safe_strings = /#{@monitor_safe_strings.gsub("||", "|")}/io
+        watch_list = Regexp.new(#{monitor_pattern('monitor_strings', 'watch').inspect}, Regexp::IGNORECASE)
+        safe_strings = Regexp.new(#{monitor_pattern('monitor_safe_strings', 'safe').inspect}, Regexp::IGNORECASE)
 
         # Opens a titled GTK window for status display.
         #

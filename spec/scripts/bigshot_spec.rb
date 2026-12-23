@@ -4112,3 +4112,257 @@ RSpec.describe 'bigshot Setup.with_defaults' do
     end
   end
 end
+
+# The interaction monitor's two lists (;bigshot setup, Misc tab: "Watch for
+# strings (or regexes) that contain" and "....except if they also contain"),
+# stored as "||"-separated text in UserVars.op.
+#   - the startup block that seeds their defaults wrote them double-quoted,
+#     which dropped the backslashes, and re-seeded a list the user had emptied
+#   - the monitor read two instance variables nothing ever set, so under Lich
+#     (whose nil answers any method with nil) both patterns were empty: every
+#     line counted as safe and no alert was ever raised
+#   - one entry that is not a valid pattern must not stop the monitor
+module BigshotMonitorListsSpec
+  SOURCE_PATH = find_lic_source('bigshot.lic', from: __dir__)
+  SOURCE = File.read(SOURCE_PATH).gsub("\r\n", "\n")
+
+  def self.extract(pattern, label)
+    extract_from_source(SOURCE, pattern, label: label, source_path: SOURCE_PATH)
+  end
+
+  SEED_SRC = extract(/^if UserVars\n.*?^end$/m, 'UserVars.op startup block')
+  MONITOR_PATTERN_SRC = extract(/^  def monitor_pattern\(key, list_name\).*?^  end$/m, 'monitor_pattern')
+  MONITOR_INTERACTION_SRC = extract(/^  def monitor_interaction\(\).*?^  end$/m, 'monitor_interaction')
+
+  # What a character who never edited the safe list has stored: the old
+  # double-quoted default, backslashes gone.
+  DAMAGED_SAFE_DEFAULT = "[(?!Private)w*]-GS(?:T|IV):||We've noted a troubling increase in bandit activity recently||inviting you to join||Dreavening"
+
+  module UserVars
+    class << self
+      attr_accessor :op
+
+      def save = nil
+    end
+  end
+
+  module Char
+    def self.name = 'Tester'
+  end
+
+  module Gtk
+    def self.queue = nil
+  end
+
+  # Runs the real startup block against +op+ and returns the resulting hash.
+  def self.seed(op)
+    UserVars.op = op
+    module_eval(SEED_SRC)
+    UserVars.op
+  end
+
+  # Stand-in for Bigshot holding the real monitor methods.
+  class Harness
+    attr_reader :warnings, :monitor_code
+
+    class_eval(MONITOR_PATTERN_SRC)
+    class_eval(MONITOR_INTERACTION_SRC)
+
+    def initialize(enabled: true)
+      @MONITOR_INTERACTION = enabled
+      @warnings = []
+    end
+
+    def debug_msg(*) = nil
+
+    def message(_type, text)
+      @warnings << text
+    end
+
+    def start_exec_script(code, *)
+      @monitor_code = code
+    end
+  end
+
+  # Stand-in for the exec script the monitor code runs in.
+  class MonitorScript
+    attr_reader :echoed
+
+    def initialize(lines)
+      @lines = lines.dup
+      @echoed = []
+    end
+
+    def get = @lines.shift
+    def running?(_name) = true
+
+    def echo(text)
+      @echoed << text
+    end
+
+    def run(code)
+      instance_eval(code)
+      self
+    end
+  end
+
+  # Starts the monitor with +op+ as the stored settings, feeds it +lines+ and
+  # returns the lines it raised an alert for, plus the harness.
+  def self.alerts(op, lines)
+    UserVars.op = op
+    harness = Harness.new
+    harness.monitor_interaction
+    script = MonitorScript.new(lines).run(harness.monitor_code)
+    [script.echoed.map { |text| text.delete_prefix('AUTOBOT ALERT: ') }, harness]
+  end
+end
+
+RSpec.describe 'bigshot interaction monitor lists' do
+  ns = BigshotMonitorListsSpec
+
+  def as_pattern(list)
+    Regexp.new(list.gsub('||', '|'), Regexp::IGNORECASE)
+  end
+
+  describe 'default lists at startup' do
+    let(:seeded) { ns.seed({}) }
+
+    it 'stores the defaults with their backslashes' do
+      expect(seeded['monitor_safe_strings']).to start_with('\[(?!Private)\w*\]-GS(?:T|IV):||We\'ve noted')
+      expect(seeded['monitor_strings']).to include('[Rr](\s)*[Ee](\s)*[Pp](\s)*[Oo](\s)*[Rr](\s)*[Tt]')
+    end
+
+    it 'counts public channel chat as safe, but not a private channel' do
+      safe = as_pattern(seeded['monitor_safe_strings'])
+      expect(safe).to match('[General]-GSIV:Somebody: "please SEND help"')
+      expect(safe).to match('[Merchant]-GST:Somebody: "selling"')
+      expect(safe).not_to match('[Private]-GSIV:Somebody: "are you there?"')
+    end
+
+    it 'watches for REPORT spelled out with any whitespace' do
+      expect(as_pattern(seeded['monitor_strings'])).to match("r e p\to r t")
+    end
+
+    it 'leaves a list the user emptied empty' do
+      op = ns.seed({ 'monitor_strings' => '', 'monitor_safe_strings' => '' })
+      expect(op['monitor_strings']).to eq('')
+      expect(op['monitor_safe_strings']).to eq('')
+    end
+
+    it 'repairs a stored copy of the old safe default that lost its backslashes' do
+      op = ns.seed({ 'monitor_strings' => 'SEND', 'monitor_safe_strings' => ns::DAMAGED_SAFE_DEFAULT.dup })
+      expect(op['monitor_safe_strings']).to eq(seeded['monitor_safe_strings'])
+      expect(op['monitor_strings']).to eq('SEND')
+    end
+
+    it 'leaves an edited safe list alone, even one built on the old default' do
+      edited = "#{ns::DAMAGED_SAFE_DEFAULT}||my friend"
+      expect(ns.seed({ 'monitor_safe_strings' => edited.dup })['monitor_safe_strings']).to eq(edited)
+      expect(ns.seed({ 'monitor_safe_strings' => 'Dreavening' })['monitor_safe_strings']).to eq('Dreavening')
+    end
+  end
+
+  describe 'building a pattern from a list' do
+    let(:harness) { ns::Harness.new }
+
+    def pattern_for(harness, list)
+      BigshotMonitorListsSpec::UserVars.op = { 'monitor_strings' => list }
+      harness.monitor_pattern('monitor_strings', 'watch')
+    end
+
+    it 'joins the entries' do
+      expect(pattern_for(harness, 'taps you||nods to you')).to eq('taps you|nods to you')
+      expect(harness.warnings).to be_empty
+    end
+
+    it 'matches nothing for an empty or missing list' do
+      ['', nil, '||'].each do |list|
+        source = pattern_for(harness, list)
+        expect(Regexp.new(source)).not_to match('')
+        expect(Regexp.new(source)).not_to match('Somebody taps you.')
+      end
+      expect(harness.warnings).to be_empty
+    end
+
+    it 'drops blank entries instead of matching every line' do
+      expect(pattern_for(harness, 'taps you||||nods to you||')).to eq('taps you|nods to you')
+    end
+
+    it 'keeps a list that is only valid as a whole' do
+      expect(pattern_for(harness, '(taps||nods to) you')).to eq('(taps|nods to) you')
+      expect(harness.warnings).to be_empty
+    end
+
+    it 'leaves out an entry that is not a valid pattern and says which' do
+      expect(pattern_for(harness, 'taps you||(||nods to you')).to eq('taps you|nods to you')
+      expect(harness.warnings.size).to eq(1)
+      expect(harness.warnings.first).to include('"("').and include('watch list').and include(';bigshot setup')
+    end
+
+    it 'matches nothing, with a warning, when the entries only clash with each other' do
+      source = pattern_for(harness, '(?<who>taps) you||(nods)\1')
+      expect(source).to eq('(?!)')
+      expect(harness.warnings.size).to eq(1)
+      expect(harness.warnings.first).to include('watch list').and include(';bigshot setup')
+    end
+
+    it 'matches nothing when no entry is valid' do
+      source = pattern_for(harness, '(||[a')
+      expect(source).to eq('(?!)')
+      expect(harness.warnings.size).to eq(2)
+    end
+  end
+
+  describe 'the running monitor' do
+    let(:whisper) { 'Somebody whispers, "Are you there?"' }
+    let(:chat) { '[General]-GSIV:Somebody: "SEND me a whisper"' }
+    let(:swing) { 'You swing a broadsword at a kobold!' }
+
+    it 'alerts on a watched line, not on channel chat or ordinary lines' do
+      alerts, harness = ns.alerts(ns.seed({}), [swing, chat, whisper])
+      expect(alerts).to eq([whisper])
+      expect(harness.warnings).to be_empty
+    end
+
+    it 'ignores letter case in both lists' do
+      op = { 'monitor_strings' => 'whispers,', 'monitor_safe_strings' => 'dreavening' }
+      alerts, = ns.alerts(op, ['SOMEBODY WHISPERS, "HI"', 'Dreavening whispers, "Hi."'])
+      expect(alerts).to eq(['SOMEBODY WHISPERS, "HI"'])
+    end
+
+    it 'still starts and alerts when one watch entry is not a valid pattern' do
+      alerts, harness = ns.alerts({ 'monitor_strings' => 'whispers,||(', 'monitor_safe_strings' => 'Dreavening' }, [swing, whisper])
+      expect(alerts).to eq([whisper])
+      expect(harness.warnings.size).to eq(1)
+    end
+
+    it 'still starts when one safe entry is not a valid pattern' do
+      alerts, harness = ns.alerts({ 'monitor_strings' => 'whispers,', 'monitor_safe_strings' => '[a||there' }, [whisper, 'Else whispers, "Hi."'])
+      expect(alerts).to eq(['Else whispers, "Hi."'])
+      expect(harness.warnings.first).to include('"[a"').and include('safe list')
+    end
+
+    it 'raises no alert at all with an empty watch list' do
+      alerts, = ns.alerts({ 'monitor_strings' => '', 'monitor_safe_strings' => '' }, [swing, chat, whisper])
+      expect(alerts).to be_empty
+    end
+
+    it 'treats nothing as safe with an empty safe list' do
+      alerts, = ns.alerts({ 'monitor_strings' => 'SEND||whispers,', 'monitor_safe_strings' => '' }, [swing, chat, whisper])
+      expect(alerts).to eq([chat, whisper])
+    end
+
+    it 'takes quotes, slashes and #{ in an entry as plain pattern text' do
+      tricky = 'says, "hi"/bye'
+      alerts, = ns.alerts({ 'monitor_strings' => "#{tricky}||\#{boom}", 'monitor_safe_strings' => '' }, [swing, "Somebody #{tricky}", 'a #{boom} b'])
+      expect(alerts).to eq(["Somebody #{tricky}", 'a #{boom} b'])
+    end
+
+    it 'starts nothing when Monitor Interactions is off' do
+      ns::UserVars.op = ns.seed({})
+      harness = ns::Harness.new(enabled: false)
+      harness.monitor_interaction
+      expect(harness.monitor_code).to be_nil
+    end
+  end
+end
