@@ -720,6 +720,31 @@ module CatalogDB
       end
     end
 
+    # Rows for what INVENTORY FULL lists and the inventory feed doesn't count as
+    # worn: hidden items, which it leaves out, and its "reserved" ones.
+    #
+    # @param seen [Array<String>] ids of the items the feed already gave rows for
+    # @return [Array<Hash>]
+    def self.unlisted(lines, seen)
+      flags = inventory_flags(lines)
+      parents = []
+      # the list is indented and ends with its count; anything else in between
+      # is the room going on around you
+      lines.take_while { |line| !line.include?('(Items: ') }.filter_map do |line|
+        link = line.start_with?('  ') && LOOK_LINK.match(line) or next
+        id, noun, short = link.captures
+        # contents are indented under what holds them
+        indent = line[/\A */].size
+        parents.pop while parents.any? && parents.last.first >= indent
+        path = parents.map(&:last)
+        parents << [indent, noun]
+        next if seen.include?(id)
+
+        name = text(line).sub(/(?:\s*\((?:registered|marked|hidden)\))+\s*\z/, '').strip.sub(LEADING_ARTICLE, '')
+        item_row(INVENTORY, path, name, noun, type: item_type(short.sub(LEADING_ARTICLE, ''), noun), **flags[id])
+      end
+    end
+
     # @return [Hash, nil] :amount, :status, :contents from LOOK IN a jar
     def self.jar(lines)
       m = JAR_LOOK.match(text(lines.join(' '))) or return nil
@@ -958,7 +983,7 @@ module CatalogDB
     # Rows for everything in your hands, worn, and placed alongside you.
     #
     # @return [Hash{Integer=>Array<Hash>}, nil] rows by location id, or nil
-    #   when the inventory feed did not answer
+    #   when the inventory feed or INVENTORY FULL did not answer
     def self.inventory
       snap = Lich::Common::Inventory.refresh(timeout: 10) or return nil
       by_location = {
@@ -969,19 +994,19 @@ module CatalogDB
       # the feed has no registered/marked/hidden flags, so read them from
       # INVENTORY FULL, which links each item by the same id. It leaves out
       # what is in closed containers; those flags stay nil (unknown) here.
-      flags = inventory_flags
+      # Only it lists hidden items, so without it they would look gone.
+      worn = command('inventory full', INVENTORY_START, timeout: 10)
+      return nil if worn.empty?
+
+      flags = Parse.inventory_flags(worn + command('inventory hands full', INVENTORY_START, timeout: 10))
+      unlisted = Parse.unlisted(worn, by_location.values.flatten.map { |row| row[:item].id })
       unknown = { marked: nil, registered: nil, hidden: nil }
       by_location.each_value { |rows| rows.each { |row| row.merge!(flags[row[:item].id] || unknown) } }
       catch(:unreadable) do
         by_location.each_value { |rows| add_contents(rows) }
+        by_location[INVENTORY].concat(unlisted)
         by_location.transform_values { |rows| rows.map { |row| row.except(:item) } }
       end
-    end
-
-    # @return [Hash{String=>Hash}] flags by item id, for worn and held items
-    def self.inventory_flags
-      lines = command('inventory full', INVENTORY_START, timeout: 10) + command('inventory hands full', INVENTORY_START, timeout: 10)
-      Parse.inventory_flags(lines)
     end
 
     # Counts what is in jars, note stacks and bags of holding, adding a row for
@@ -1042,7 +1067,7 @@ module CatalogDB
     def self.jar_rows(row, where = nil)
       lines = look_in(row[:item].id, where)
       found = Parse.jar(lines)
-      row[:status] = 'empty' if Parse.text(lines.join(' ')).match?(/ is empty\.|There is nothing in there\./)
+      row[:status] = 'empty' if Parse.text(lines.join(' ')).match?(/ is empty\.|There is nothing in (?:there|the [^.]+)\./)
       row[:status] = found[:status] if found
       return [] unless found&.dig(:amount)&.positive?
 

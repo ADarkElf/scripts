@@ -423,6 +423,30 @@ RSpec.describe 'catalog' do
       )
     end
 
+    it 'reads what INVENTORY FULL lists and the feed does not' do
+      lines = [
+        'You are currently wearing:',
+        '  a <a exist="100" noun="statue">small statue</a>',
+        '  a <a exist="101" noun="cloak">voluminous mist tartan cloak</a> lined in silver-tipped aquerne (registered) (marked)',
+        '      a <a exist="102" noun="cube">solid moonstone cube</a>',
+        '      an <a exist="103" noun="orb">shimmering indigo orb</a> cradled in wire (hidden)',
+        'A <a exist="200" noun="radical">triton radical</a> charges into view!',
+        '  <a exist="104" noun="oil">some oil</a> (hidden)',
+        '  an <a exist="105" noun="halo">aventurine halo</a> (registered) (marked) (hidden)',
+        ' ',
+        '(Items: 6)',
+        '  A <a exist="200" noun="radical">triton radical</a> is stunned!'
+      ]
+      columns = %i[location_id level path name noun marked registered hidden]
+      expect(parse.unlisted(lines, %w[101 102]).map { |row| row.values_at(*columns) }).to eq([
+                                                                                               [2, 0, '', 'small statue', 'statue', false, false, false],
+                                                                                               [2, 1, 'cloak', 'shimmering indigo orb cradled in wire', 'orb', false, false, true],
+                                                                                               [2, 0, '', 'oil', 'oil', false, false, true],
+                                                                                               [2, 0, '', 'aventurine halo', 'halo', true, true, true]
+                                                                                             ])
+      expect(parse.unlisted(lines, %w[100 101 102 103 104 105])).to eq([])
+    end
+
     it "drops the game's uncommon tag from item types" do
       expect(parse.item_type('bronze-bound compendium', 'compendium')).to eq('unknown')
       expect(parse.item_type('indigo orb', 'orb')).to eq('magic')
@@ -484,10 +508,36 @@ RSpec.describe 'catalog' do
         jar = CatalogSpec::FakeItem.new('1', 'jar', 'jar', 'a jar containing gems', [], [])
         snap = double(right_hand: jar, left_hand: nil, worn: [], at_feet: [])
         stub_const('CatalogSpec::Harness::Lich::Common::Inventory', double(refresh: snap))
-        allow(scan).to receive_messages(inventory_flags: {}, look_in: ['Inside the jar you see 2 portions of gems. It is mostly empty.'])
+        allow(scan).to receive_messages(command: ['You are currently wearing:'], look_in: ['Inside the jar you see 2 portions of gems. It is mostly empty.'])
         rows = scan.inventory
         expect(rows.fetch(1).last).to include(stack: 'jar', amount: 2, location_id: 1)
         expect(rows.fetch(2)).to be_empty
+      end
+
+      it 'saves hidden and reserved items from INVENTORY FULL' do
+        cloak = CatalogSpec::FakeItem.new('1', 'cloak', 'a cloak', 'a wool cloak', [], [])
+        stub_const('CatalogSpec::Harness::Lich::Common::Inventory', double(refresh: double(right_hand: nil, left_hand: nil, worn: [cloak], at_feet: [])))
+        full = ['You are currently wearing:', '  a <a exist="2" noun="statue">small statue</a>',
+                '  a <a exist="1" noun="cloak">wool cloak</a> (marked)', '  a <a exist="3" noun="mask">silk mask</a> (hidden)']
+        allow(scan).to receive(:command).with('inventory full', any_args).and_return(full)
+        allow(scan).to receive(:command).with('inventory hands full', any_args).and_return(['You are holding nothing at this time.'])
+        expect(scan.inventory.fetch(2).map { |row| row.values_at(:name, :marked, :hidden) })
+          .to eq([['wool cloak', true, false], ['small statue', false, false], ['silk mask', false, true]])
+      end
+
+      it 'reads no inventory when INVENTORY FULL goes unanswered' do
+        stub_const('CatalogSpec::Harness::Lich::Common::Inventory', double(refresh: double(right_hand: nil, left_hand: nil, worn: [], at_feet: [])))
+        allow(scan).to receive(:command).and_return([])
+        expect(scan.inventory).to be_nil
+      end
+
+      it 'marks an empty jar as empty with FLAG SORTEDVIEW on or off' do
+        ['There is nothing in there.', 'There is nothing in the <a exist="2" noun="bottle">bottle</a>.'].each do |reply|
+          row = item('green bottle', item: double(id: '2'))
+          allow(scan).to receive(:look_in).and_return([reply])
+          expect(scan.jar_rows(row)).to eq([])
+          expect(row[:status]).to eq('empty')
+        end
       end
 
       describe '.boh_rows' do
